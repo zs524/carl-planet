@@ -198,11 +198,16 @@ def next_month(state: dict[str, Any]) -> None:
     state["turn"] += 1
 
 
-def ai_polish(state: dict[str, Any], policy: dict[str, Any], result: dict[str, Any], event: dict[str, Any]) -> str:
+def ai_polish(state: dict[str, Any], policy: dict[str, Any], result: dict[str, Any], event: dict[str, Any]) -> tuple[str, str]:
+    """返回：(AI 文本, 错误信息)。AI 失败不影响本地结算。"""
     profiles = load_json(CONFIG_PATH, {"profiles": [], "active": ""})
     active = next((p for p in profiles.get("profiles", []) if p.get("name") == profiles.get("active")), None)
-    if not state.get("ai_enabled") or not active or OpenAI is None:
-        return ""
+    if not state.get("ai_enabled"):
+        return "", "AI 未启用，已使用本地规则结算。"
+    if not active:
+        return "", "未找到当前接口配置。"
+    if OpenAI is None:
+        return "", "缺少 openai 依赖，请重新打包或安装依赖。"
     try:
         client = OpenAI(api_key=active["api_key"], base_url=active["base_url"], timeout=active.get("timeout", 20))
         mode = state.get("token_mode", "极简")
@@ -219,9 +224,9 @@ def ai_polish(state: dict[str, Any], policy: dict[str, Any], result: dict[str, A
             temperature=0.35,
             max_tokens=max_tokens,
         )
-        return resp.choices[0].message.content.strip()
-    except Exception:
-        return ""
+        return resp.choices[0].message.content.strip(), ""
+    except Exception as e:
+        return "", f"{type(e).__name__}: {str(e)[:180]}"
 
 
 class App:
@@ -235,6 +240,7 @@ class App:
         self.state = load_json(SAVE_PATH, None) or default_state()
         self.state["token_mode"] = self.configs.get("token_mode", "极简")
         self.busy = False
+        self.ai_pending = False
         self.setup_style()
         self.show_boot()
 
@@ -381,6 +387,8 @@ class App:
         bottom.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.brief = scrolledtext.ScrolledText(bb, bg="#081424", fg="#cbd5e1", insertbackground="#cbd5e1", relief="flat", height=8, font=("Microsoft YaHei UI", 10))
         self.brief.pack(fill="both", expand=True)
+        self.ai_status = ttk.Label(bb, text="AI 状态：未调用", style="CardText.TLabel")
+        self.ai_status.pack(anchor="w", pady=(8, 0))
 
     def build_policy(self) -> None:
         p = self.tab_policy
@@ -502,6 +510,13 @@ class App:
             self.brief.insert("end", s["reports"][-1])
         else:
             self.brief.insert("end", "欢迎进入卡尔星球。先选择一条政策，或在“官员与流程”中开展人事管理。")
+        if hasattr(self, "ai_status"):
+            if self.ai_pending:
+                self.ai_status.config(text="AI 状态：正在后台生成简报……")
+            elif s.get("ai_enabled"):
+                self.ai_status.config(text="AI 状态：已启用，等待下一次政策结算。")
+            else:
+                self.ai_status.config(text="AI 状态：未启用，使用本地规则结算。")
         self.refresh_policy()
         self.refresh_officials()
         self.refresh_audit()
@@ -554,7 +569,6 @@ class App:
             return
         income, expense = monthly_settlement(self.state)
         event = choose_event(self.state)
-        ai_text = ai_polish(self.state, policy, result, event)
         report = (
             f"【{self.state['year']}年{self.state['month']}月治理简报】\n"
             f"政策：{policy['template']}；牵头：{policy['dept']}；落实度：{result['execution']}%。\n"
@@ -562,15 +576,42 @@ class App:
             f"事件：{event['name']}。{event['desc']}\n"
             f"变化：{self.format_changes(result['changes'])}。\n"
         )
-        if ai_text:
-            report += f"AI 润色：{ai_text}\n"
         if bypass:
             report += "风险提示：本次操作留下异常记录，审计、举报或巡视可能在后续月份触发调查。\n"
+        report += "AI 润色：正在生成……\n"
         self.state["policies"].append({"month": f"{self.state['year']}-{self.state['month']}", **policy, **result})
         self.state["events"].append({"time": f"{self.state['year']}-{self.state['month']}", **event})
         self.state["reports"].append(report)
         self.state["audit_logs"].append({"time": f"{self.state['year']}-{self.state['month']}", "text": f"发布{policy['template']}，落实度{result['execution']}%。"})
         next_month(self.state)
+        self.save(silent=True)
+        self.refresh_all()
+        self.start_ai_polish(policy, result, event)
+
+    def start_ai_polish(self, policy: dict[str, Any], result: dict[str, Any], event: dict[str, Any]) -> None:
+        if self.ai_pending:
+            self.ai_status.config(text="AI 状态：上一次请求仍在处理，本次跳过。")
+            return
+        self.ai_pending = True
+        self.ai_status.config(text="AI 状态：正在后台生成简报……")
+
+        def worker() -> None:
+            text, error = ai_polish(self.state, policy, result, event)
+            self.root.after(0, lambda: self.finish_ai_polish(text, error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_ai_polish(self, text: str, error: str) -> None:
+        self.ai_pending = False
+        if not self.state["reports"]:
+            self.ai_status.config(text="AI 状态：没有可更新的简报。")
+            return
+        if text:
+            self.state["reports"][-1] = self.state["reports"][-1].replace("AI 润色：正在生成……", f"AI 润色：{text}")
+            self.ai_status.config(text="AI 状态：生成成功。")
+        else:
+            self.state["reports"][-1] = self.state["reports"][-1].replace("AI 润色：正在生成……", f"AI 润色：未生成。{error}")
+            self.ai_status.config(text=f"AI 状态：失败。{error}")
         self.save(silent=True)
         self.refresh_all()
 
