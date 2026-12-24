@@ -236,9 +236,14 @@ class App:
         self.root.geometry("1440x900")
         self.root.minsize(1180, 760)
         self.root.configure(bg="#07111f")
-        self.configs = load_json(CONFIG_PATH, {"profiles": [], "active": "", "token_mode": "极简"})
+        self.configs = load_json(CONFIG_PATH, {"profiles": [], "active": "", "token_mode": "极简", "ai_enabled": True, "call_mode": "后台异步"})
         self.state = load_json(SAVE_PATH, None) or default_state()
         self.state["token_mode"] = self.configs.get("token_mode", "极简")
+        has_active_profile = bool(self.configs.get("active")) and any(
+            p.get("name") == self.configs.get("active") for p in self.configs.get("profiles", [])
+        )
+        self.state["ai_enabled"] = self.configs.get("ai_enabled", has_active_profile)
+        self.state["call_mode"] = self.configs.get("call_mode", "后台异步")
         self.busy = False
         self.ai_pending = False
         self.setup_style()
@@ -446,14 +451,23 @@ class App:
 
     def build_api_tab(self) -> None:
         api = self.tab_api
-        left, lb = self.card(api, "接口配置中心")
-        left.pack(side="left", fill="both", expand=True, padx=12, pady=12)
+        api_nb = ttk.Notebook(api)
+        api_nb.pack(fill="both", expand=True, padx=12, pady=12)
+
+        config_tab = ttk.Frame(api_nb)
+        model_tab = ttk.Frame(api_nb)
+        strategy_tab = ttk.Frame(api_nb)
+        api_nb.add(config_tab, text="接口配置")
+        api_nb.add(model_tab, text="模型选择")
+        api_nb.add(strategy_tab, text="调用策略")
+
+        left, lb = self.card(config_tab, "接口配置中心")
+        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.profile_var = tk.StringVar()
         self.base_var = tk.StringVar()
         self.key_var = tk.StringVar()
         self.model_var = tk.StringVar()
         self.timeout_var = tk.IntVar(value=20)
-        self.tokens_var = tk.StringVar(value=self.state.get("token_mode", "极简"))
         fields = [("配置名称", self.profile_var), ("Base URL", self.base_var), ("API Key", self.key_var), ("模型名", self.model_var)]
         for i, (label, var) in enumerate(fields):
             ttk.Label(lb, text=label, style="CardText.TLabel").grid(row=i, column=0, sticky="w", pady=7)
@@ -461,17 +475,15 @@ class App:
             ttk.Entry(lb, textvariable=var, width=48, show=show).grid(row=i, column=1, pady=7)
         ttk.Label(lb, text="超时秒数", style="CardText.TLabel").grid(row=4, column=0, sticky="w", pady=7)
         ttk.Spinbox(lb, from_=5, to=120, textvariable=self.timeout_var, width=10).grid(row=4, column=1, sticky="w")
-        ttk.Label(lb, text="Token 模式", style="CardText.TLabel").grid(row=5, column=0, sticky="w", pady=7)
-        ttk.Combobox(lb, textvariable=self.tokens_var, values=["极简", "标准", "详细"], state="readonly", width=12).grid(row=5, column=1, sticky="w")
         btns = ttk.Frame(lb, style="Card.TFrame")
-        btns.grid(row=6, column=0, columnspan=2, pady=14)
+        btns.grid(row=5, column=0, columnspan=2, pady=14)
         ttk.Button(btns, text="保存配置", style="Primary.TButton", command=self.save_profile).pack(side="left")
         ttk.Button(btns, text="测试连接", style="Ghost.TButton", command=self.test_profile).pack(side="left", padx=8)
         ttk.Button(btns, text="设为当前", style="Ghost.TButton", command=self.set_active).pack(side="left")
         ttk.Button(btns, text="删除", style="Danger.TButton", command=self.delete_profile).pack(side="left", padx=8)
 
-        right, rb = self.card(api, "已保存接口与调用策略")
-        right.pack(side="right", fill="both", expand=True, padx=(0, 12), pady=12)
+        right, rb = self.card(config_tab, "已保存接口")
+        right.pack(side="right", fill="both", expand=True, padx=(8, 0))
         self.profile_tree = ttk.Treeview(rb, columns=("name", "base", "model", "active"), show="headings")
         for col, text, width in [("name", "名称", 130), ("base", "Base URL", 260), ("model", "模型", 150), ("active", "当前", 70)]:
             self.profile_tree.heading(col, text=text)
@@ -480,6 +492,30 @@ class App:
         ttk.Button(rb, text="载入选中配置", style="Ghost.TButton", command=self.load_profile).pack(pady=10)
         self.api_status = ttk.Label(rb, text="", style="CardText.TLabel", wraplength=360)
         self.api_status.pack(anchor="w")
+
+        model_box, mb = self.card(model_tab, "模型调用选项")
+        model_box.pack(fill="both", expand=True)
+        ttk.Label(mb, text="选择当前接口使用的模型。保存后，游戏每次结算只调用这一个模型。", style="CardText.TLabel").pack(anchor="w")
+        self.model_choice_var = tk.StringVar()
+        self.model_list = ttk.Combobox(mb, textvariable=self.model_choice_var, values=["deepseek-chat", "deepseek-reasoner"], state="readonly", width=32)
+        self.model_list.pack(anchor="w", pady=12)
+        ttk.Button(mb, text="应用模型选择", style="Primary.TButton", command=self.apply_model_choice).pack(anchor="w")
+        ttk.Label(mb, text="说明：deepseek-chat 更省 Token、响应更快；deepseek-reasoner 推理更强，但耗时和消耗通常更高。", style="CardText.TLabel", wraplength=620).pack(anchor="w", pady=14)
+        self.model_status = ttk.Label(mb, text="当前模型：未选择", style="CardText.TLabel")
+        self.model_status.pack(anchor="w")
+
+        strategy_box, sb = self.card(strategy_tab, "调用策略")
+        strategy_box.pack(fill="both", expand=True)
+        self.ai_enabled_var = tk.BooleanVar(value=self.state.get("ai_enabled", True))
+        self.call_mode_var = tk.StringVar(value=self.state.get("call_mode", "后台异步"))
+        self.tokens_var = tk.StringVar(value=self.state.get("token_mode", "极简"))
+        ttk.Checkbutton(sb, text="启用 AI 润色（关闭后只保留本地结算）", variable=self.ai_enabled_var, command=self.save_strategy).pack(anchor="w", pady=8)
+        ttk.Label(sb, text="调用方式", style="CardText.TLabel").pack(anchor="w", pady=(12, 4))
+        ttk.Combobox(sb, textvariable=self.call_mode_var, values=["后台异步", "同步等待"], state="readonly", width=18).pack(anchor="w")
+        ttk.Label(sb, text="Token 模式", style="CardText.TLabel").pack(anchor="w", pady=(12, 4))
+        ttk.Combobox(sb, textvariable=self.tokens_var, values=["极简", "标准", "详细"], state="readonly", width=18).pack(anchor="w")
+        ttk.Button(sb, text="保存调用策略", style="Primary.TButton", command=self.save_strategy).pack(anchor="w", pady=16)
+        ttk.Label(sb, text="极简模式只传月份、资源、指标、风险、政策摘要和输出限制；AI 不参与数值计算。", style="CardText.TLabel", wraplength=620).pack(anchor="w")
 
     def show_api_center(self) -> None:
         self.enter_game()
@@ -511,12 +547,18 @@ class App:
         else:
             self.brief.insert("end", "欢迎进入卡尔星球。先选择一条政策，或在“官员与流程”中开展人事管理。")
         if hasattr(self, "ai_status"):
+            active_name = self.configs.get("active")
+            active = next((p for p in self.configs.get("profiles", []) if p.get("name") == active_name), None)
             if self.ai_pending:
                 self.ai_status.config(text="AI 状态：正在后台生成简报……")
-            elif s.get("ai_enabled"):
-                self.ai_status.config(text="AI 状态：已启用，等待下一次政策结算。")
+            elif not s.get("ai_enabled"):
+                self.ai_status.config(text="AI 状态：已关闭，使用本地规则结算。")
+            elif not active:
+                self.ai_status.config(text="AI 状态：已启用，但还没有选择当前接口。")
+            elif not active.get("api_key") or not active.get("model"):
+                self.ai_status.config(text="AI 状态：接口信息不完整，请检查 API Key 和模型名。")
             else:
-                self.ai_status.config(text="AI 状态：未启用，使用本地规则结算。")
+                self.ai_status.config(text=f"AI 状态：已启用，当前模型 {active.get('model')}，等待下一次政策结算。")
         self.refresh_policy()
         self.refresh_officials()
         self.refresh_audit()
@@ -545,6 +587,47 @@ class App:
         for p in self.configs.get("profiles", []):
             active = "是" if p.get("name") == self.configs.get("active") else ""
             self.profile_tree.insert("", "end", values=(p.get("name"), p.get("base_url"), p.get("model"), active))
+        active_name = self.configs.get("active")
+        active = next((p for p in self.configs.get("profiles", []) if p.get("name") == active_name), None)
+        current_model = active.get("model", "") if active else ""
+        if hasattr(self, "model_choice_var"):
+            self.model_choice_var.set(current_model)
+        if hasattr(self, "model_status"):
+            self.model_status.config(text=f"当前模型：{current_model or '未选择'}")
+        if hasattr(self, "ai_enabled_var"):
+            self.ai_enabled_var.set(self.state.get("ai_enabled", True))
+        if hasattr(self, "call_mode_var"):
+            self.call_mode_var.set(self.state.get("call_mode", "后台异步"))
+        if hasattr(self, "tokens_var"):
+            self.tokens_var.set(self.state.get("token_mode", "极简"))
+
+    def apply_model_choice(self) -> None:
+        name = self.configs.get("active")
+        profile = next((p for p in self.configs.get("profiles", []) if p.get("name") == name), None)
+        if not profile:
+            messagebox.showwarning("提示", "请先保存并选择一个接口配置。")
+            return
+        model = self.model_choice_var.get().strip()
+        if not model:
+            messagebox.showwarning("提示", "请选择模型。")
+            return
+        profile["model"] = model
+        save_json(CONFIG_PATH, self.configs)
+        self.model_var.set(model)
+        self.refresh_profiles()
+        self.api_status.config(text=f"已将 {name} 的模型切换为 {model}。")
+
+    def save_strategy(self) -> None:
+        self.state["ai_enabled"] = bool(self.ai_enabled_var.get())
+        self.state["call_mode"] = self.call_mode_var.get()
+        self.state["token_mode"] = self.tokens_var.get()
+        self.configs["ai_enabled"] = self.state["ai_enabled"]
+        self.configs["call_mode"] = self.state["call_mode"]
+        self.configs["token_mode"] = self.state["token_mode"]
+        save_json(CONFIG_PATH, self.configs)
+        self.save(silent=True)
+        self.refresh_all()
+        self.api_status.config(text="调用策略已保存。")
 
     def insert_template(self) -> None:
         name = self.template_var.get()
@@ -589,17 +672,29 @@ class App:
         self.start_ai_polish(policy, result, event)
 
     def start_ai_polish(self, policy: dict[str, Any], result: dict[str, Any], event: dict[str, Any]) -> None:
+        if not self.state.get("ai_enabled", True):
+            if self.state["reports"]:
+                self.state["reports"][-1] = self.state["reports"][-1].replace("AI 润色：正在生成……", "AI 润色：已关闭，仅保留本地结算结果。")
+            self.ai_status.config(text="AI 状态：已关闭。")
+            self.save(silent=True)
+            self.refresh_all()
+            return
         if self.ai_pending:
             self.ai_status.config(text="AI 状态：上一次请求仍在处理，本次跳过。")
             return
         self.ai_pending = True
-        self.ai_status.config(text="AI 状态：正在后台生成简报……")
+        self.ai_status.config(text="AI 状态：正在生成简报……")
 
         def worker() -> None:
             text, error = ai_polish(self.state, policy, result, event)
             self.root.after(0, lambda: self.finish_ai_polish(text, error))
 
-        threading.Thread(target=worker, daemon=True).start()
+        if self.state.get("call_mode") == "同步等待":
+            self.root.update_idletasks()
+            text, error = ai_polish(self.state, policy, result, event)
+            self.finish_ai_polish(text, error)
+        else:
+            threading.Thread(target=worker, daemon=True).start()
 
     def finish_ai_polish(self, text: str, error: str) -> None:
         self.ai_pending = False
@@ -679,9 +774,13 @@ class App:
     def new_game(self) -> None:
         if messagebox.askyesno("确认", "确定开启新游戏？当前存档会被覆盖。"):
             self.state = default_state()
-            self.state["ai_enabled"] = bool(self.configs.get("active"))
+            has_active_profile = bool(self.configs.get("active")) and any(
+                p.get("name") == self.configs.get("active") for p in self.configs.get("profiles", [])
+            )
+            self.state["ai_enabled"] = self.configs.get("ai_enabled", has_active_profile)
             self.state["ai_profile"] = self.configs.get("active", "")
             self.state["token_mode"] = self.configs.get("token_mode", "极简")
+            self.state["call_mode"] = self.configs.get("call_mode", "后台异步")
             self.save(silent=True)
             self.refresh_all()
 
@@ -706,6 +805,7 @@ class App:
             self.configs["active"] = name
         save_json(CONFIG_PATH, self.configs)
         self.state["token_mode"] = self.tokens_var.get()
+        self.configs["token_mode"] = self.tokens_var.get()
         self.refresh_profiles()
         self.api_status.config(text="配置已保存到本地。API Key 不会写入代码或上传仓库。")
 
@@ -730,10 +830,12 @@ class App:
             return
         name = self.profile_tree.item(sel[0], "values")[0]
         self.configs["active"] = name
+        self.configs["ai_enabled"] = True
         self.state["ai_enabled"] = True
         self.state["ai_profile"] = name
         save_json(CONFIG_PATH, self.configs)
-        self.refresh_profiles()
+        self.save(silent=True)
+        self.refresh_all()
         self.api_status.config(text=f"当前接口：{name}。AI 仅用于简短润色，不参与数值计算。")
 
     def delete_profile(self) -> None:
@@ -744,9 +846,11 @@ class App:
         self.configs["profiles"] = [p for p in self.configs["profiles"] if p.get("name") != name]
         if self.configs.get("active") == name:
             self.configs["active"] = ""
+            self.configs["ai_enabled"] = False
             self.state["ai_enabled"] = False
         save_json(CONFIG_PATH, self.configs)
-        self.refresh_profiles()
+        self.save(silent=True)
+        self.refresh_all()
 
     def test_profile(self) -> None:
         if OpenAI is None:
