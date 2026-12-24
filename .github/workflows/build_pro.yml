@@ -1,0 +1,40 @@
+name: Build Carl Planet Pro
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install openai pyinstaller
+
+      - name: Build Windows EXE
+        run: |
+          python -m PyInstaller --onefile --windowed --clean carl_planet_pro.py
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: carl-planet-pro-windows
+          path: dist/carl_planet_pro.exe
+          if-no-files-found: error
+#（注：内容由AI生成）
